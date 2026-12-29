@@ -1,0 +1,817 @@
+// Portions adapted from "Kalman Velocity Trend Channel [QuantAlgo]"
+// Licensed under Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International
+// https://creativecommons.org/licenses/by-nc-sa/4.0/
+// © QuantAlgo
+
+//@version=6
+indicator(
+     title = "cxfx 9 & 21 EMA Break & Retest + Kalman Velocity Channel",
+     shorttitle = "9/21 EMA + Kalman",
+     overlay = true,
+     max_labels_count = 500,
+     max_lines_count = 300,
+     max_boxes_count = 100
+ )
+
+// ============================================================================
+// 1. EMA, LEVEL, SESSION & B&R INPUTS
+// ============================================================================
+grp_ema = "EMAs (9 / 21 / 33 / 50 / 200)"
+fastLen      = input.int(9,    "9 EMA (Fast)",             minval = 1, maxval = 200,  group = grp_ema)
+showEma9     = input.bool(true, "Show 9 EMA (Purple)",     group = grp_ema)
+
+slowLen      = input.int(21,   "21 EMA (Slow)",            minval = 1, maxval = 500,  group = grp_ema)
+showEma21    = input.bool(true, "Show 21 EMA (Yellow)",    group = grp_ema)
+
+instLen      = input.int(33,   "33 EMA (Institution)",     minval = 1, maxval = 500,  group = grp_ema)
+showEma33    = input.bool(true, "Show 33 EMA (Blue)",      group = grp_ema)
+
+midLen       = input.int(50,   "50 EMA",                   minval = 1, maxval = 500,  group = grp_ema)
+showEma50    = input.bool(true, "Show 50 EMA (White)",     group = grp_ema)
+
+longLen      = input.int(200,  "200 EMA",                  minval = 1, maxval = 1000, group = grp_ema)
+showEma200   = input.bool(true, "Show 200 EMA (Red)",      group = grp_ema)
+
+showEmaFill  = input.bool(true,  "Shade 9/21 EMA Cloud",       group = grp_ema)
+showCrossSig = input.bool(true,  "Show BUY/SELL Signals",      group = grp_ema)
+showBrArrows = input.bool(false, "Show Break & Retest Arrows", group = grp_ema)
+
+grp_lvl = "Key Levels"
+showYdHL      = input.bool(true, "Yesterday High / Low", group = grp_lvl)
+showLvlLabels = input.bool(true, "Show Level Price Labels", group = grp_lvl)
+showPmHL      = input.bool(true, "Premarket High / Low", group = grp_lvl)
+showDailySR   = input.bool(true, "Daily S/R Pivots", group = grp_lvl)
+srPivLen      = input.int(3, "Daily Pivot Lookback", minval = 1, maxval = 20, group = grp_lvl)
+dayLines      = input.bool(true, "Plot Levels Only For Current Trading Day", group = grp_lvl)
+
+grp_sess = "Session Clock & Ranges (SAST / NY)"
+tzMode      = input.string("SAST", "Clock Reference", options = ["SAST", "NY"], group = grp_sess)
+pmSession   = input.session("1100-1525", "Premarket Window (HHMM-HHMM)", group = grp_sess)
+showAsiaHL  = input.bool(true, "Show Asia High / Low / EQ", group = grp_sess)
+asiaSess    = input.session("0100-0900", "Asia Session (HHMM-HHMM)", group = grp_sess)
+showLonHL   = input.bool(true, "Show London High / Low / EQ", group = grp_sess)
+lonSess     = input.session("0900-1500", "London Session (HHMM-HHMM)", group = grp_sess)
+showNyHL    = input.bool(true, "Show NY High / Low / EQ", group = grp_sess)
+nySess      = input.session("1500-2200", "NY Session (HHMM-HHMM)", group = grp_sess)
+tradeSess   = input.session("0500-2300", "Active Trade Window", group = grp_sess)
+useSessGate = input.bool(false, "Only Trigger Inside Trade Window", group = grp_sess)
+
+grp_br = "Break & Retest Rules"
+atrLen      = input.int(14, "ATR Length", minval = 1, maxval = 200, group = grp_br)
+retestTol   = input.float(0.35, "Retest Zone Tolerance (x ATR)", minval = 0.05, maxval = 2.0, step = 0.05, group = grp_br)
+slBufferAtr = input.float(0.25, "Stop Buffer Beyond Retest (x ATR)", minval = 0.0, maxval = 2.0, step = 0.05, group = grp_br)
+crossSwing  = input.int(5, "Cross SL Swing Lookback (Bars)", minval = 1, maxval = 50, group = grp_br)
+showTargets = input.bool(true, "Show Latest Entry / SL / TP Lines", group = grp_br)
+
+// ============================================================================
+// 2. KALMAN VELOCITY TREND CHANNEL INPUTS
+// ============================================================================
+var string core_settings    = "════════ Kalman Core Settings ════════"
+var string kalman_settings  = "════════ Kalman Filter Settings ════════"
+var string channel_settings = "════════ Kalman Channel Settings ════════"
+var string visual_settings  = "════════ Kalman Visual Settings ════════"
+
+bool   showKalman       = input.bool(true, "Show Kalman Velocity Trend Channel", group = core_settings)
+string presetInput      = input.string("Default", "Preset", group = core_settings, options = ["Default", "Fast Response", "Smooth Trend"])
+float  srcInput         = input.source(hlc3, "Source", group = core_settings)
+
+float  processInput     = input.float(0.015, "Process Noise (Q)", group = kalman_settings, minval = 0.0001, step = 0.005)
+float  measureInput     = input.float(0.8, "Measurement Noise (R)", group = kalman_settings, minval = 0.0, step = 0.1)
+
+float  multInput        = input.float(2.0, "Channel Multiplier", group = channel_settings, minval = 0.0, step = 0.1)
+int    lookbackInput    = input.int(34, "Innovation Lookback", group = channel_settings, minval = 1, maxval = 5000)
+string triggerInput     = input.string("Close", "Reversal Trigger", group = channel_settings, options = ["Close", "Wick"])
+
+string colorPreset      = input.string("Custom", "Color Preset", group = visual_settings, options = ["Custom", "Classic", "Aqua", "Cosmic", "Cyber", "Neon"])
+color  bullCustomInput  = input.color(#00ffaa, "Bullish Color", group = visual_settings)
+color  bearCustomInput  = input.color(#ff0000, "Bearish Color", group = visual_settings)
+bool   fillInput        = input.bool(true, "Show Channel Fill", group = visual_settings)
+bool   labelsInput      = input.bool(true, "Show Trend Change Labels", group = visual_settings)
+bool   barsInput        = input.bool(true, "Color Bars", group = visual_settings)
+int    barTranspInput   = input.int(0, "Bar Transparency", group = visual_settings, minval = 0, maxval = 100)
+bool   bgInput          = input.bool(false, "Color Background", group = visual_settings)
+int    bgTranspInput    = input.int(85, "Background Transparency", group = visual_settings, minval = 0, maxval = 100)
+
+// ============================================================================
+// 3. NON-REPAINTING DAILY, SESSION & PREMARKET LEVELS
+// ============================================================================
+var string tzStr = tzMode == "SAST" ? "UTC+2" : "America/New_York"
+
+f_daily_hl() =>
+    float yHigh = request.security(syminfo.tickerid, "D", high[1], lookahead = barmerge.lookahead_off)
+    float yLow  = request.security(syminfo.tickerid, "D", low[1],  lookahead = barmerge.lookahead_off)
+    [yHigh, yLow]
+
+f_daily_pivots(int plen) =>
+    float pHigh = request.security(syminfo.tickerid, "D", ta.pivothigh(high, plen, plen), lookahead = barmerge.lookahead_off)
+    float pLow  = request.security(syminfo.tickerid, "D", ta.pivotlow(low, plen, plen),   lookahead = barmerge.lookahead_off)
+    [pHigh, pLow]
+
+[ydHigh, ydLow]     = f_daily_hl()
+[dPivHigh, dPivLow] = f_daily_pivots(srPivLen)
+
+// Only spend drawing budget on recent bars (avoids timeouts on long history)
+bool drawRecent = barstate.islast or (last_bar_index - bar_index <= 500)
+
+int  dayKey = year(time, tzStr) * 10000 + month(time, tzStr) * 100 + dayofmonth(time, tzStr)
+bool newDay = na(dayKey[1]) or dayKey != dayKey[1]
+
+var int   dayStartBar = bar_index
+var float dayYdHigh   = na
+var float dayYdLow    = na
+var float lastRes     = na
+var float lastSup     = na
+
+var line lYdHigh = na
+var line lYdLow  = na
+var line lPmHigh = na
+var line lPmLow  = na
+var line lRes    = na
+var line lSup    = na
+
+var label lblYdHigh = na
+var label lblYdLow  = na
+
+// Premarket High / Low tracker
+bool inPm     = not na(time(timeframe.period, pmSession, tzStr))
+bool newPmDay = inPm and not inPm[1]
+
+var float pmCurrHigh = na
+var float pmCurrLow  = na
+var float pmHigh     = na
+var float pmLow      = na
+var int   pmStartBar = bar_index
+
+if newPmDay
+    pmCurrHigh := high
+    pmCurrLow  := low
+    pmStartBar := bar_index
+else if inPm
+    pmCurrHigh := na(pmCurrHigh) ? high : math.max(pmCurrHigh, high)
+    pmCurrLow  := na(pmCurrLow)  ? low  : math.min(pmCurrLow, low)
+    pmHigh     := pmCurrHigh
+    pmLow      := pmCurrLow
+
+// Asia Session
+bool inAsia = not na(time(timeframe.period, asiaSess, tzStr))
+var float asiaHigh     = na
+var float asiaLow      = na
+var float asiaMid      = na
+var int   asiaStartBar = na
+var int   asiaEndBar   = na
+var box   boxAsia      = na
+var line  lAsiaHigh    = na
+var line  lAsiaLow     = na
+var line  lAsiaMid    = na
+var label lblAsiaHigh  = na
+var label lblAsiaLow   = na
+var label lblAsiaEq    = na
+var label lblAsiaMid   = na
+
+// London Session
+bool inLon = not na(time(timeframe.period, lonSess, tzStr))
+var float lonHigh     = na
+var float lonLow      = na
+var float lonMid      = na
+var int   lonStartBar = na
+var int   lonEndBar   = na
+var box   boxLon      = na
+var line  lLonHigh    = na
+var line  lLonLow     = na
+var line  lLonMid     = na
+var label lblLonHigh  = na
+var label lblLonLow   = na
+var label lblLonEq    = na
+var label lblLonMid   = na
+
+// NY Session
+bool inNy = not na(time(timeframe.period, nySess, tzStr))
+var float nyHigh     = na
+var float nyLow      = na
+var float nyMid      = na
+var int   nyStartBar = na
+var int   nyEndBar   = na
+var box   boxNy      = na
+var line  lNyHigh    = na
+var line  lNyLow     = na
+var line  lNyMid     = na
+var label lblNyHigh  = na
+var label lblNyLow   = na
+var label lblNyEq    = na
+var label lblNyMid   = na
+
+if newDay
+    dayStartBar  := bar_index
+    dayYdHigh    := ydHigh
+    dayYdLow     := ydLow
+    asiaHigh     := na
+    asiaLow      := na
+    asiaMid      := na
+    asiaStartBar := na
+    asiaEndBar   := na
+    lonHigh      := na
+    lonLow       := na
+    lonMid       := na
+    lonStartBar  := na
+    lonEndBar    := na
+    nyHigh       := na
+    nyLow        := na
+    nyMid        := na
+    nyStartBar   := na
+    nyEndBar     := na
+    if dayLines
+        lYdHigh     := na
+        lYdLow      := na
+        lPmHigh     := na
+        lPmLow      := na
+        lRes        := na
+        lSup        := na
+        boxAsia     := na
+        lAsiaHigh   := na
+        lAsiaLow    := na
+        lAsiaMid    := na
+        lblAsiaMid  := na
+        boxLon      := na
+        lLonHigh    := na
+        lLonLow     := na
+        lLonMid     := na
+        lblLonMid   := na
+        boxNy       := na
+        lNyHigh     := na
+        lNyLow      := na
+        lNyMid      := na
+        lblNyMid    := na
+
+if inAsia
+    if na(asiaHigh)
+        asiaHigh     := high
+        asiaLow      := low
+        asiaStartBar := bar_index
+    else
+        asiaHigh := math.max(asiaHigh, high)
+        asiaLow  := math.min(asiaLow, low)
+    asiaMid    := (asiaHigh + asiaLow) / 2.0
+    asiaEndBar := bar_index
+bool asiaStarted = not na(asiaHigh) and not na(asiaStartBar) and not na(asiaEndBar)
+
+if inLon
+    if na(lonHigh)
+        lonHigh     := high
+        lonLow      := low
+        lonStartBar := bar_index
+    else
+        lonHigh := math.max(lonHigh, high)
+        lonLow  := math.min(lonLow, low)
+    lonMid    := (lonHigh + lonLow) / 2.0
+    lonEndBar := bar_index
+bool lonStarted = not na(lonHigh) and not na(lonStartBar) and not na(lonEndBar)
+
+if inNy
+    if na(nyHigh)
+        nyHigh     := high
+        nyLow      := low
+        nyStartBar := bar_index
+    else
+        nyHigh := math.max(nyHigh, high)
+        nyLow  := math.min(nyLow, low)
+    nyMid    := (nyHigh + nyLow) / 2.0
+    nyEndBar := bar_index
+bool nyStarted = not na(nyHigh) and not na(nyStartBar) and not na(nyEndBar)
+
+if not na(dPivHigh)
+    lastRes := dPivHigh
+    if dayLines
+        lRes := na
+if not na(dPivLow)
+    lastSup := dPivLow
+    if dayLines
+        lSup := na
+
+// Helper functions
+f_sync_day_line(line ln, bool enabled, float price, int startBar, color col, string styleMode) =>
+    line out = ln
+    if enabled and not na(price) and not na(startBar)
+        if na(out)
+            string lstyle = styleMode == "dashed" ? line.style_dashed : (styleMode == "dotted" ? line.style_dotted : line.style_solid)
+            out := line.new(startBar, price, bar_index, price, xloc = xloc.bar_index, color = col, style = lstyle, width = 1)
+        else
+            line.set_xy1(out, startBar, price)
+            line.set_xy2(out, bar_index, price)
+    out
+
+f_sync_lvl_label(label lbl, bool enabled, float price, int barIdx, color col, string tag) =>
+    label out = lbl
+    if enabled and not na(price)
+        string txt = tag + " " + str.tostring(price, format.mintick)
+        if na(out)
+            out := label.new(barIdx, price, txt, xloc = xloc.bar_index, style = label.style_label_left, color = col, textcolor = color.white, size = size.normal)
+        else
+            label.set_xy(out, barIdx, price)
+            label.set_text(out, txt)
+    else if not na(out)
+        label.delete(out)
+        out := na
+    out
+
+f_sync_session_box(box b, bool enabled, int startBar, int endBar, float topPrice, float botPrice, color bgCol, color borderCol) =>
+    box out = b
+    if enabled
+        if na(out)
+            out := box.new(startBar, topPrice, endBar, botPrice, xloc = xloc.bar_index, bgcolor = bgCol, border_color = borderCol, border_width = 1)
+        else
+            box.set_lefttop(out, startBar, topPrice)
+            box.set_rightbottom(out, endBar, botPrice)
+    else if not na(out)
+        box.delete(out)
+        out := na
+    out
+
+f_sync_session_mid_label(label lbl, bool enabled, int startBar, int endBar, float midPrice, string txt, color txtCol) =>
+    label out = lbl
+    if enabled
+        int midBar = int(math.round((startBar + endBar) / 2.0))
+        if na(out)
+            out := label.new(midBar, midPrice, txt, xloc = xloc.bar_index, style = label.style_none, textcolor = txtCol, size = size.normal)
+        else
+            label.set_xy(out, midBar, midPrice)
+    else if not na(out)
+        label.delete(out)
+        out := na
+    out
+
+var color ydCol   = color.new(#000000, 0)
+var color asiaCol = color.new(#8e24aa, 0)
+var color lonCol  = color.new(#fb8c00, 0)
+var color nyCol   = color.new(#00897b, 0)
+var color pmCol   = color.new(#29b6f6, 0)
+var color srCol   = color.new(#795548, 0)
+
+if drawRecent
+    int segStart     = dayLines ? dayStartBar : 0
+    int pmSegStart   = dayLines ? math.max(dayStartBar, pmStartBar) : 0
+    int asiaSegStart = dayLines ? math.max(dayStartBar, nz(asiaStartBar, dayStartBar)) : nz(asiaStartBar, 0)
+    int lonSegStart  = dayLines ? math.max(dayStartBar, nz(lonStartBar, dayStartBar))  : nz(lonStartBar, 0)
+    int nySegStart   = dayLines ? math.max(dayStartBar, nz(nyStartBar, dayStartBar))   : nz(nyStartBar, 0)
+
+    lYdHigh := f_sync_day_line(lYdHigh, showYdHL,    dayYdHigh, segStart,   ydCol, "solid")
+    lYdLow  := f_sync_day_line(lYdLow,  showYdHL,    dayYdLow,  segStart,   ydCol, "solid")
+    lPmHigh := f_sync_day_line(lPmHigh, showPmHL,    pmHigh,    pmSegStart, pmCol, "dashed")
+    lPmLow  := f_sync_day_line(lPmLow,  showPmHL,    pmLow,     pmSegStart, pmCol, "dashed")
+    lRes    := f_sync_day_line(lRes,    showDailySR, lastRes,   segStart,   srCol, "solid")
+    lSup    := f_sync_day_line(lSup,    showDailySR, lastSup,   segStart,   srCol, "solid")
+
+    bool showAsiaBox = showAsiaHL and asiaStarted
+    bool showLonBox  = showLonHL  and lonStarted
+    bool showNyBox   = showNyHL   and nyStarted
+
+    lAsiaHigh := f_sync_day_line(lAsiaHigh, showAsiaBox, asiaHigh, asiaSegStart, asiaCol, "dotted")
+    lAsiaLow  := f_sync_day_line(lAsiaLow,  showAsiaBox, asiaLow,  asiaSegStart, asiaCol, "dotted")
+    lAsiaMid  := f_sync_day_line(lAsiaMid,  showAsiaBox, asiaMid,  asiaSegStart, asiaCol, "dashed")
+
+    lLonHigh  := f_sync_day_line(lLonHigh,  showLonBox,  lonHigh,  lonSegStart,  lonCol,  "dotted")
+    lLonLow   := f_sync_day_line(lLonLow,   showLonBox,  lonLow,   lonSegStart,  lonCol,  "dotted")
+    lLonMid   := f_sync_day_line(lLonMid,  showLonBox,  lonMid,   lonSegStart,  lonCol,  "dashed")
+
+    lNyHigh   := f_sync_day_line(lNyHigh,   showNyBox,   nyHigh,   nySegStart,   nyCol,   "dotted")
+    lNyLow    := f_sync_day_line(lNyLow,    showNyBox,   nyLow,    nySegStart,   nyCol,   "dotted")
+    lNyMid    := f_sync_day_line(lNyMid,    showNyBox,   nyMid,   nySegStart,   nyCol,   "dashed")
+
+    boxAsia := f_sync_session_box(boxAsia, showAsiaBox, asiaStartBar, asiaEndBar, asiaHigh, asiaLow, color.new(#90a4ae, 75), asiaCol)
+    boxLon  := f_sync_session_box(boxLon,  showLonBox,  lonStartBar,  lonEndBar,  lonHigh,  lonLow,  color.new(#ffb74d, 80), lonCol)
+    boxNy   := f_sync_session_box(boxNy,   showNyBox,   nyStartBar,   nyEndBar,   nyHigh,   nyLow,   color.new(#4db6ac, 80), nyCol)
+
+    lblAsiaMid := f_sync_session_mid_label(lblAsiaMid, showAsiaBox, asiaStartBar, asiaEndBar, asiaMid, "ASIA",     color.new(#1b5e20, 0))
+    lblLonMid  := f_sync_session_mid_label(lblLonMid,  showLonBox,  lonStartBar,  lonEndBar,  lonMid,  "LONDON",   color.new(#e65100, 0))
+    lblNyMid   := f_sync_session_mid_label(lblNyMid,   showNyBox,   nyStartBar,  nyEndBar,   nyMid,   "NEW YORK", color.new(#004d40, 0))
+
+// Right-side price labels ONLY on the last bar (major speedup)
+if barstate.islast
+    int lblBar = bar_index + 1
+    lblYdHigh   := f_sync_lvl_label(lblYdHigh,   showYdHL and showLvlLabels,                  dayYdHigh, lblBar, ydCol,   "PDH")
+    lblYdLow    := f_sync_lvl_label(lblYdLow,    showYdHL and showLvlLabels,                  dayYdLow,  lblBar, ydCol,   "PDL")
+    lblAsiaHigh := f_sync_lvl_label(lblAsiaHigh, showAsiaHL and showLvlLabels and asiaStarted, asiaHigh, lblBar, asiaCol, "ASH")
+    lblAsiaEq   := f_sync_lvl_label(lblAsiaEq,   showAsiaHL and showLvlLabels and asiaStarted, asiaMid,  lblBar, asiaCol, "AS EQ")
+    lblAsiaLow  := f_sync_lvl_label(lblAsiaLow,  showAsiaHL and showLvlLabels and asiaStarted, asiaLow,  lblBar, asiaCol, "ASL")
+    lblLonHigh  := f_sync_lvl_label(lblLonHigh,  showLonHL and showLvlLabels and lonStarted,   lonHigh,  lblBar, lonCol,  "LOH")
+    lblLonEq    := f_sync_lvl_label(lblLonEq,    showLonHL and showLvlLabels and lonStarted,   lonMid,   lblBar, lonCol,  "LO EQ")
+    lblLonLow   := f_sync_lvl_label(lblLonLow,   showLonHL and showLvlLabels and lonStarted,   lonLow,   lblBar, lonCol,  "LOL")
+    lblNyHigh   := f_sync_lvl_label(lblNyHigh,   showNyHL and showLvlLabels and nyStarted,     nyHigh, lblBar, nyCol,   "NYH")
+    lblNyEq     := f_sync_lvl_label(lblNyEq,     showNyHL and showLvlLabels and nyStarted,     nyMid,  lblBar, nyCol,   "NY EQ")
+    lblNyLow    := f_sync_lvl_label(lblNyLow,   showNyHL and showLvlLabels and nyStarted,     nyLow,  lblBar, nyCol,   "NYL")
+
+bool inTradeSess = not useSessGate or not na(time(timeframe.period, tradeSess, tzStr))
+
+// ============================================================================
+// 4. EMA BIAS, PERSISTENT CROSS STATE & KEY LEVEL ARRAY
+// ============================================================================
+float ema9   = ta.ema(close, fastLen)
+float ema21  = ta.ema(close, slowLen)
+float ema33  = ta.ema(close, instLen)
+float ema50  = ta.ema(close, midLen)
+float ema200 = ta.ema(close, longLen)
+float atr    = math.max(ta.atr(atrLen), syminfo.mintick)
+
+bool bullEma = ema9 > ema21
+bool bearEma = ema9 < ema21
+
+bool crossBuy  = ta.crossover(ema9, ema21)
+bool crossSell = ta.crossunder(ema9, ema21)
+
+var int crossState = 0
+if crossBuy
+    crossState := 1
+else if crossSell
+    crossState := -1
+
+bool newBuyCross  = crossBuy and nz(crossState[1], 0) != 1
+bool newSellCross = crossSell and nz(crossState[1], 0) != -1
+
+// Reuse single persistent array instead of allocating on every bar
+var float[] keyLevels = array.new_float()
+array.clear(keyLevels)
+if showYdHL
+    if not na(dayYdHigh)
+        array.push(keyLevels, dayYdHigh)
+    if not na(dayYdLow)
+        array.push(keyLevels, dayYdLow)
+if showPmHL
+    if not na(pmHigh)
+        array.push(keyLevels, pmHigh)
+    if not na(pmLow)
+        array.push(keyLevels, pmLow)
+if showDailySR
+    if not na(lastRes)
+        array.push(keyLevels, lastRes)
+    if not na(lastSup)
+        array.push(keyLevels, lastSup)
+if showAsiaHL and asiaStarted
+    array.push(keyLevels, asiaHigh)
+    array.push(keyLevels, asiaMid)
+    array.push(keyLevels, asiaLow)
+if showLonHL and lonStarted
+    array.push(keyLevels, lonHigh)
+    array.push(keyLevels, lonMid)
+    array.push(keyLevels, lonLow)
+if showNyHL and nyStarted
+    array.push(keyLevels, nyHigh)
+    array.push(keyLevels, nyMid)
+    array.push(keyLevels, nyLow)
+
+f_calc_target(bool isLong, float entryPrice, float stopPrice, float[] lvls, float atrVal) =>
+    float nextLvl = na
+    int cnt = array.size(lvls)
+    if cnt > 0
+        for i = 0 to cnt - 1
+            float lvl = array.get(lvls, i)
+            if isLong and lvl > entryPrice + atrVal * 0.2
+                nextLvl := na(nextLvl) ? lvl : math.min(nextLvl, lvl)
+            if not isLong and lvl < entryPrice - atrVal * 0.2
+                nextLvl := na(nextLvl) ? lvl : math.max(nextLvl, lvl)
+    float risk = math.max(isLong ? entryPrice - stopPrice : stopPrice - entryPrice, syminfo.mintick)
+    na(nextLvl) ? (isLong ? entryPrice + risk * 2.0 : entryPrice - risk * 2.0) : nextLvl
+
+// ============================================================================
+// 5. BREAK -> RETEST -> RESUME STATE MACHINE
+// ============================================================================
+var int   setupState    = 0
+var float armedLevel    = na
+var bool  retestTouched = false
+var float retestExtreme = na
+
+float tol = atr * retestTol
+
+float brokenBullLvl = na
+float brokenBearLvl = na
+
+int lvlCount = array.size(keyLevels)
+if lvlCount > 0 and (bullEma or bearEma)
+    for i = 0 to lvlCount - 1
+        float lvl = array.get(keyLevels, i)
+        if bullEma and close[1] <= lvl and close > lvl
+            brokenBullLvl := na(brokenBullLvl) ? lvl : math.min(brokenBullLvl, lvl)
+        if bearEma and close[1] >= lvl and close < lvl
+            brokenBearLvl := na(brokenBearLvl) ? lvl : math.max(brokenBearLvl, lvl)
+
+if not na(brokenBullLvl) and bullEma
+    setupState    := 1
+    armedLevel    := brokenBullLvl
+    retestTouched := false
+    retestExtreme := low
+else if not na(brokenBearLvl) and bearEma
+    setupState    := -1
+    armedLevel    := brokenBearLvl
+    retestTouched := false
+    retestExtreme := high
+
+if setupState == 1 and not bullEma
+    setupState := 0
+    armedLevel := na
+if setupState == -1 and not bearEma
+    setupState := 0
+    armedLevel := na
+
+bool  longSignal  = false
+bool  shortSignal = false
+float sigStop     = na
+float sigTarget   = na
+
+if setupState == 1 and not na(armedLevel)
+    if low <= armedLevel + tol and close >= armedLevel - tol * 0.25
+        retestTouched := true
+        retestExtreme := na(retestExtreme) ? low : math.min(retestExtreme, low)
+    if close < armedLevel - tol
+        setupState := 0
+        armedLevel := na
+    else if retestTouched and inTradeSess and close > armedLevel and close > open and close > close[1]
+        longSignal := true
+        sigStop    := retestExtreme - atr * slBufferAtr
+        sigTarget  := f_calc_target(true, close, sigStop, keyLevels, atr)
+        setupState := 0
+        armedLevel := na
+
+if setupState == -1 and not na(armedLevel)
+    if high >= armedLevel - tol and close <= armedLevel + tol * 0.25
+        retestTouched := true
+        retestExtreme := na(retestExtreme) ? high : math.max(retestExtreme, high)
+    if close > armedLevel + tol
+        setupState := 0
+        armedLevel := na
+    else if retestTouched and inTradeSess and close < armedLevel and close < open and close < close[1]
+        shortSignal := true
+        sigStop     := retestExtreme + atr * slBufferAtr
+        sigTarget   := f_calc_target(false, close, sigStop, keyLevels, atr)
+        setupState  := 0
+        armedLevel  := na
+
+// ============================================================================
+// 6. KALMAN VELOCITY TREND CHANNEL ENGINE (CACHED THEME COLORS)
+// ============================================================================
+var float processNoise = presetInput == "Fast Response" ? 0.045 : presetInput == "Smooth Trend" ? 0.005 : processInput
+var float measureNoise = presetInput == "Fast Response" ? 0.4   : presetInput == "Smooth Trend" ? 1.8   : measureInput
+var float channelMult  = presetInput == "Fast Response" ? 1.6   : presetInput == "Smooth Trend" ? 2.5   : multInput
+var int   errorLen     = presetInput == "Fast Response" ? 20    : presetInput == "Smooth Trend" ? 55    : lookbackInput
+
+f_brightness(color c) =>
+    (color.r(c) * 299.0 + color.g(c) * 587.0 + color.b(c) * 114.0) / 1000.0
+
+f_themed(color c, bool isLight, float lightCap, float darkFloor) =>
+    float cB = f_brightness(c)
+    if isLight and cB > lightCap
+        color.rgb(color.r(c) * lightCap / cB, color.g(c) * lightCap / cB, color.b(c) * lightCap / cB)
+    else if not isLight and cB < darkFloor
+        float t = (darkFloor - cB) / (255.0 - cB)
+        color.rgb(color.r(c) + (255.0 - color.r(c)) * t, color.g(c) + (255.0 - color.g(c)) * t, color.b(c) + (255.0 - color.b(c)) * t)
+    else
+        c
+
+// Pre-compute bull & bear theme colors ONCE instead of every bar
+var bool  lightBg        = f_brightness(chart.bg_color) >= 128.0
+var color rawBull        = colorPreset == "Classic" ? #00ff00 : colorPreset == "Aqua" ? #00d4ff : colorPreset == "Cosmic" ? #49ffce : colorPreset == "Cyber" ? #00cccc : colorPreset == "Neon" ? #ffff00 : bullCustomInput
+var color rawBear        = colorPreset == "Classic" ? #ff0000 : colorPreset == "Aqua" ? #ff8c00 : colorPreset == "Cosmic" ? #9932cc : colorPreset == "Cyber" ? #ff6600 : colorPreset == "Neon" ? #ff00ff : bearCustomInput
+var color bullLineColor  = f_themed(rawBull, lightBg, 100.0, 70.0)
+var color bearLineColor  = f_themed(rawBear, lightBg, 100.0, 70.0)
+var color bullSoftColor  = f_themed(rawBull, lightBg, 150.0, 50.0)
+var color bearSoftColor  = f_themed(rawBear, lightBg, 150.0, 50.0)
+var color bullLabelText  = f_brightness(bullLineColor) >= 128.0 ? #000000 : #ffffff
+var color bearLabelText  = f_brightness(bearLineColor) >= 128.0 ? #000000 : #ffffff
+
+var float level    = na
+var float velocity = 0.0
+var float cov00    = 1.0
+var float cov01    = 0.0
+var float cov10    = 0.0
+var float cov11    = 1.0
+float innovation   = na
+
+if na(level)
+    level := srcInput
+
+if not na(srcInput)
+    float predLevel   = level + velocity
+    float pred00      = cov00 + cov10 + cov01 + cov11 + processNoise
+    float pred01      = cov01 + cov11
+    float pred10      = cov10 + cov11
+    float pred11      = cov11 + processNoise * 0.25
+    float denom       = pred00 + measureNoise
+    float gainLevel   = pred00 / denom
+    float gainVelo    = pred10 / denom
+    innovation := srcInput - predLevel
+    level      := predLevel + gainLevel * innovation
+    velocity   := velocity + gainVelo * innovation
+    cov00      := (1.0 - gainLevel) * pred00
+    cov01      := (1.0 - gainLevel) * pred01
+    cov10      := pred10 - gainVelo * pred00
+    cov11      := pred11 - gainVelo * pred01
+
+float typicalError = ta.rma(math.abs(innovation), errorLen) * 1.2533141373 // sqrt(pi / 2)
+float upperChannel = level + typicalError * channelMult
+float lowerChannel = level - typicalError * channelMult
+bool  wickTest     = triggerInput == "Wick"
+float upperTest    = wickTest ? high : close
+float lowerTest    = wickTest ? low : close
+
+var int   trendState  = 0
+var float channelLine = na
+
+if not na(typicalError)
+    if trendState == 0
+        if barstate.isconfirmed
+            trendState  := close >= level ? 1 : -1
+            channelLine := trendState == 1 ? lowerChannel : upperChannel
+    else if trendState == 1
+        channelLine := math.max(channelLine, lowerChannel)
+        if barstate.isconfirmed and lowerTest < channelLine and velocity <= 0
+            trendState  := -1
+            channelLine := upperChannel
+    else
+        channelLine := math.min(channelLine, upperChannel)
+        if barstate.isconfirmed and upperTest > channelLine and velocity >= 0
+            trendState  := 1
+            channelLine := lowerChannel
+
+bool bullishSignal = trendState == 1 and trendState[1] == -1
+bool bearishSignal = trendState == -1 and trendState[1] == 1
+bool trendChanged  = bullishSignal or bearishSignal
+
+var int trendAge = 0
+trendAge := trendState == 0 or trendChanged ? 0 : math.min(trendAge + 1, 25)
+
+// ============================================================================
+// 7. PLOTS, VISUALS, CROSS LABELS & ENTRY / SL / TP
+// ============================================================================
+pFast = plot(showEma9   ? ema9   : na, "9 EMA",                color = color.purple, linewidth = 2)
+pSlow = plot(showEma21  ? ema21  : na, "21 EMA",               color = color.yellow, linewidth = 2)
+plot(showEma33  ? ema33  : na, "33 EMA (Institution)", color = color.blue,   linewidth = 2)
+plot(showEma50  ? ema50  : na, "50 EMA",               color = color.white,  linewidth = 2)
+plot(showEma200 ? ema200 : na, "200 EMA",              color = color.red,    linewidth = 2)
+
+fill(pFast, pSlow, color = showEmaFill and showEma9 and showEma21 ? (bullEma ? color.new(#4a9cf9, 72) : bearEma ? color.new(#ef5350, 88) : na) : na, title = "9/21 EMA Cloud")
+
+// Kalman visuals
+color lineColor = trendState == -1 ? bearLineColor : bullLineColor
+color softColor = trendState == -1 ? bearSoftColor : bullSoftColor
+color labelText = trendState == -1 ? bearLabelText : bullLabelText
+bool  trendOn   = trendState != 0
+bool  showFill  = showKalman and fillInput and trendOn and not trendChanged
+
+float speed    = showKalman and barsInput and trendOn and typicalError > 0 ? math.min(math.abs(velocity) / typicalError, 1.0) : 0.0
+color barShade = showKalman and barsInput and trendOn ? color.from_gradient(speed, 0.0, 1.0, color.new(lineColor, math.min(barTranspInput + 55, 100)), color.new(lineColor, barTranspInput)) : na
+color bgShade  = showKalman and bgInput and trendOn   ? color.from_gradient(trendAge, 0, 25, color.new(softColor, math.min(bgTranspInput + 11, 100)), color.new(softColor, bgTranspInput)) : na
+
+basisPlot   = plot(showKalman and trendOn ? level : na, "Kalman Basis", color = color.new(lineColor, 25), linewidth = 2)
+channelPlot = plot(showKalman ? channelLine : na, "Kalman Channel Line", color = showKalman and trendOn and not trendChanged ? lineColor : na, linewidth = 2, style = plot.style_linebr)
+fill(basisPlot, channelPlot, level, channelLine, showFill ? color.new(softColor, 72) : na, showFill ? color.new(softColor, 95) : na, title = "Kalman Channel Fill")
+plot(velocity, "Kalman Velocity", color = lineColor, editable = false, display = display.data_window)
+barcolor(barShade, title = "Kalman Bar Color")
+bgcolor(bgShade, title = "Kalman Background Color")
+
+if showKalman and labelsInput and bullishSignal
+    label.new(bar_index, channelLine, "▲", color = lineColor, textcolor = labelText, style = label.style_label_up, size = size.small)
+if showKalman and labelsInput and bearishSignal
+    label.new(bar_index, channelLine, "▼", color = lineColor, textcolor = labelText, style = label.style_label_down, size = size.small)
+
+// 9/21 Cloud Cross labels (format timestamp ONLY when a signal fires)
+bool confBuyCross  = newBuyCross  and barstate.isconfirmed
+bool confSellCross = newSellCross and barstate.isconfirmed
+
+if showCrossSig and (confBuyCross or confSellCross)
+    string stampTxt = str.format_time(time, "HH:mm:ss\nd MMM yyyy", tzStr)
+    if confBuyCross
+        label.new(bar_index, low,  stampTxt + "\nBuy",  xloc = xloc.bar_index, yloc = yloc.belowbar, style = label.style_label_up,   color = color.rgb(0, 30, 255), textcolor = color.white, size = size.normal)
+    if confSellCross
+        label.new(bar_index, high, stampTxt + "\nSell", xloc = xloc.bar_index, yloc = yloc.abovebar, style = label.style_label_down, color = color.rgb(255, 0, 0),  textcolor = color.white, size = size.normal)
+
+plotshape(longSignal and showBrArrows,  "9/21 B&R Long",  shape.triangleup,   location.belowbar, color = color.rgb(0, 30, 255), size = size.normal)
+plotshape(shortSignal and showBrArrows, "9/21 B&R Short", shape.triangledown, location.abovebar, color = color.rgb(255, 0, 0),  size = size.normal)
+
+// Unified Entry / SL / TP
+var line  entryLine       = na
+var line  slLine          = na
+var line  tpLine          = na
+var label entryLbl        = na
+var label slLbl           = na
+var label tpLbl           = na
+var int   activeTargetDir = 0
+var color entColor        = color.new(color.gray, 0)
+var color slColor         = color.rgb(220, 0, 0)
+var color tpColor         = color.rgb(0, 20, 140)
+
+if showTargets and ((confBuyCross and activeTargetDir == -1) or (confSellCross and activeTargetDir == 1))
+    line.delete(entryLine)
+    line.delete(slLine)
+    line.delete(tpLine)
+    label.delete(entryLbl)
+    label.delete(slLbl)
+    label.delete(tpLbl)
+    entryLine       := na
+    slLine          := na
+    tpLine           := na
+    entryLbl        := na
+    slLbl           := na
+    tpLbl           := na
+    activeTargetDir := 0
+
+bool  drawTargets = false
+bool  targetIsBr  = false
+int   targetDir   = 0
+float drawEntry   = na
+float drawStop    = na
+float drawTarget  = na
+
+if longSignal
+    drawTargets := true
+    targetIsBr  := true
+    targetDir   := 1
+    drawEntry   := close
+    drawStop    := sigStop
+    drawTarget  := sigTarget
+else if shortSignal
+    drawTargets := true
+    targetIsBr  := true
+    targetDir   := -1
+    drawEntry   := close
+    drawStop    := sigStop
+    drawTarget  := sigTarget
+else if confBuyCross
+    drawTargets := true
+    targetIsBr  := false
+    targetDir   := 1
+    drawEntry   := close
+    drawStop    := ta.lowest(low, crossSwing) - atr * slBufferAtr
+    drawTarget  := f_calc_target(true, close, drawStop, keyLevels, atr)
+else if confSellCross
+    drawTargets := true
+    targetIsBr  := false
+    targetDir   := -1
+    drawEntry   := close
+    drawStop    := ta.highest(high, crossSwing) + atr * slBufferAtr
+    drawTarget  := f_calc_target(false, close, drawStop, keyLevels, atr)
+
+if showTargets and drawTargets
+    line.delete(entryLine)
+    line.delete(slLine)
+    line.delete(tpLine)
+    label.delete(entryLbl)
+    label.delete(slLbl)
+    label.delete(tpLbl)
+    int    endBar = bar_index + 12
+    string srcTag = targetIsBr ? " (B&R)" : " (X)"
+    entryLine := line.new(bar_index, drawEntry,  endBar, drawEntry,  color = entColor, style = line.style_solid,  width = 1)
+    slLine    := line.new(bar_index, drawStop,   endBar, drawStop,   color = slColor,  style = line.style_dashed, width = 2)
+    tpLine    := line.new(bar_index, drawTarget, endBar, drawTarget, color = tpColor,  style = line.style_dashed, width = 2)
+    entryLbl  := label.new(endBar, drawEntry,  "ENTRY" + srcTag + " " + str.tostring(drawEntry,  format.mintick), xloc = xloc.bar_index, style = label.style_label_left, color = color.new(entColor, 15),    textcolor = color.white, size = size.normal)
+    slLbl     := label.new(endBar, drawStop,   "SL"    + srcTag + " " + str.tostring(drawStop,   format.mintick), xloc = xloc.bar_index, style = label.style_label_left, color = color.new(slColor, 15),     textcolor = color.white, size = size.normal)
+    tpLbl     := label.new(endBar, drawTarget, "TP"    + srcTag + " " + str.tostring(drawTarget, format.mintick), xloc = xloc.bar_index, style = label.style_label_left, color = color.new(color.white, 0),  textcolor = tpColor,     size = size.normal)
+    activeTargetDir := targetDir
+
+// Unified status table (only runs on last bar)
+var table stTbl = table.new(position.top_right, 2, 4, border_width = 1)
+if barstate.islast
+    string biasTxt   = bullEma ? "9 Above 21 (BUY)" : bearEma ? "9 Below 21 (SELL)" : "FLAT"
+    color  biasBg    = bullEma ? color.rgb(0, 20, 140) : bearEma ? color.rgb(220, 0, 0) : color.new(color.gray, 35)
+    string holdTxt   = crossState == 1 ? "HOLD BUY" : crossState == -1 ? "HOLD SELL" : "WAIT CROSS"
+    color  holdBg    = crossState == 1 ? color.rgb(0, 20, 140) : crossState == -1 ? color.rgb(220, 0, 0) : color.new(color.gray, 35)
+    string armTxt    = setupState == 1 ? "RETEST LONG" : setupState == -1 ? "RETEST SHORT" : "WAIT BREAK"
+    string kalmanTxt = trendState == 1 ? "BULLISH" : trendState == -1 ? "BEARISH" : "WAIT"
+    color  kalmanBg  = trendState == 0 ? color.new(color.gray, 35) : color.new(lineColor, 15)
+
+    table.cell(stTbl, 0, 0, "EMA Bias",     text_color = color.white, bgcolor = color.new(color.black, 25), text_size = size.normal)
+    table.cell(stTbl, 1, 0, biasTxt,        text_color = color.white, bgcolor = biasBg, text_size = size.normal)
+    table.cell(stTbl, 0, 1, "Cloud State",  text_color = color.white, bgcolor = color.new(color.black, 25), text_size = size.normal)
+    table.cell(stTbl, 1, 1, holdTxt,        text_color = color.white, bgcolor = holdBg, text_size = size.normal)
+    table.cell(stTbl, 0, 2, "Setup",        text_color = color.white, bgcolor = color.new(color.black, 25), text_size = size.normal)
+    table.cell(stTbl, 1, 2, armTxt,         text_color = color.white, bgcolor = color.new(color.black, 40), text_size = size.normal)
+    table.cell(stTbl, 0, 3, "Kalman Trend", text_color = color.white, bgcolor = color.new(color.black, 25), text_size = size.normal)
+    table.cell(stTbl, 1, 3, kalmanTxt,      text_color = trendState == 0 ? color.white : labelText, bgcolor = kalmanBg, text_size = size.normal)
+
+// ============================================================================
+// 8. ALERTS
+// ============================================================================
+alertcondition(newBuyCross,   "9/21 Cloud Cross BUY",      "cxfx 9/21 Cloud flipped BUY.")
+alertcondition(newSellCross,  "9/21 Cloud Cross SELL",     "cxfx 9/21 Cloud flipped SELL.")
+alertcondition(longSignal,    "9/21 Break & Retest Long",  "cxfx 9/21 B&R triggered LONG setup.")
+alertcondition(shortSignal,   "9/21 Break & Retest Short", "cxfx 9/21 B&R triggered SHORT setup.")
+alertcondition(bullishSignal, "Kalman Bullish Trend",      "Kalman Velocity Trend Channel: BULLISH trend confirmed on {{exchange}}:{{ticker}} - {{interval}}")
+alertcondition(bearishSignal, "Kalman Bearish Trend",      "Kalman Velocity Trend Channel: BEARISH trend confirmed on {{exchange}}:{{ticker}} - {{interval}}")
+alertcondition(trendChanged,  "Kalman Any Trend Change",   "Kalman Velocity Trend Channel: TREND change confirmed on {{exchange}}:{{ticker}} - {{interval}}")
+
+if barstate.isconfirmed and (newBuyCross or newSellCross or longSignal or shortSignal)
+    string alertStamp = str.format_time(time, "HH:mm:ss\nd MMM yyyy", tzStr)
+    if newBuyCross
+        alert(alertStamp + "\nBuy", alert.freq_once_per_bar)
+    if newSellCross
+        alert(alertStamp + "\nSell", alert.freq_once_per_bar)
+    if longSignal
+        alert(alertStamp + "\nBuy (B&R)", alert.freq_once_per_bar)
+    if shortSignal
+        alert(alertStamp + "\nSell (B&R)", alert.freq_once_per_bar)
+
+if barstate.isrealtime and (bullishSignal or bearishSignal)
+    string symbolText = syminfo.prefix + ":" + syminfo.ticker + " - " + timeframe.period
+    string levelText  = "Channel line at " + str.tostring(channelLine, format.mintick) + ", Kalman basis at " + str.tostring(level, format.mintick) + ", velocity at " + str.tostring(velocity, "0.########") + " per bar."
+    if bullishSignal
+        alert("Kalman Velocity Trend Channel: bullish trend confirmed with " + (wickTest ? "a high" : "a close") + " above the channel line on " + symbolText + ". " + levelText, alert.freq_once_per_bar_close)
+    if bearishSignal
+        alert("Kalman Velocity Trend Channel: bearish trend confirmed with " + (wickTest ? "a low" : "a close") + " below the channel line on " + symbolText + ". " + levelText, alert.freq_once_per_bar_close)
+
+// END OF THE SHENANIGANS
